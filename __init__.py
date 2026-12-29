@@ -1,6 +1,7 @@
 import bpy
 import os
 import subprocess
+import sys
 import tempfile
 import shutil
 from bpy.types import Operator
@@ -8,11 +9,32 @@ from bpy.props import StringProperty, EnumProperty, IntProperty
 import imageio_ffmpeg
 
 
-class RENDER_OT_animated_gif(Operator):
+def _ffmpeg_executable():
+    """Return ffmpeg, including binaries outside a macOS GUI app's PATH."""
+    try:
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except RuntimeError:
+        # Blender started from Finder or the Dock does not inherit the shell
+        # PATH, so imageio-ffmpeg cannot see Homebrew or MacPorts binaries.
+        if sys.platform == "darwin":
+            found = shutil.which(
+                "ffmpeg",
+                path=os.pathsep.join((
+                    "/opt/homebrew/bin",
+                    "/usr/local/bin",
+                    "/opt/local/bin",
+                )),
+            )
+            if found:
+                return found
+        raise
+
+
+class RENDER_OT_animation_gif(Operator):
     """Render animation and export as GIF"""
-    bl_idname = "render.animated_gif"
-    bl_label = "Render Animated .GIF"
-    bl_description = "Renders an animated .GIF image."
+    bl_idname = "render.animation_gif"
+    bl_label = "Render Animation as GIF"
+    bl_description = "Renders Animation into a .GIF image file."
     bl_options = {'PRESET', 'REGISTER'}
     filename_ext = ".gif"
 
@@ -71,7 +93,7 @@ class RENDER_OT_animated_gif(Operator):
         original_ffmpeg_codec = scene.render.ffmpeg.codec
         original_ffmpeg_format = scene.render.ffmpeg.format
 
-        temp_dir = tempfile.mkdtemp(prefix="temp_gif_")
+        temp_dir = tempfile.mkdtemp(prefix="temp_gif_render_")
         temp_video_path = os.path.join(temp_dir, "render.mp4")
 
         try:
@@ -97,7 +119,7 @@ class RENDER_OT_animated_gif(Operator):
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
             # Build FFmpeg command
-            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+            ffmpeg_exe = _ffmpeg_executable()
             cmd = [ffmpeg_exe, "-y", "-i", temp_video_path]
 
             if self.quality == 'HIGH':
@@ -142,17 +164,17 @@ class RENDER_OT_animated_gif(Operator):
 
 
 def menu_func(self, context):
-    self.layout.operator(RENDER_OT_animated_gif.bl_idname)
+    self.layout.operator(RENDER_OT_animation_gif.bl_idname)
 
 
 def register():
-    bpy.utils.register_class(RENDER_OT_animated_gif)
+    bpy.utils.register_class(RENDER_OT_animation_gif)
     bpy.types.TOPBAR_MT_render.append(menu_func)
 
 
 def unregister():
     bpy.types.TOPBAR_MT_render.remove(menu_func)
-    bpy.utils.unregister_class(RENDER_OT_animated_gif)
+    bpy.utils.unregister_class(RENDER_OT_animation_gif)
 
 
 if __name__ == "__main__":
