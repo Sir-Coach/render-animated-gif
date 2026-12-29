@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "render_gif_animation"
-version = "1.2.2"
-name = "Render Animation as .GIF"
-tagline = "Renders animated .GIF image files directly from Blender"
+version = "1.6.0"
+name = "Render Animated .GIF"
+tagline = "Renders animated .GIF images directly from Blender"
 maintainer = "byebyeLAN"
 type = "add-on"
 
@@ -80,6 +80,6 @@ wheels = [
 # BEGIN GENERATED CONTENT.
 # This must not be included in source manifests.
 [build.generated]
-platforms = ["macos-x64"]
-wheels = ["./wheels/imageio_ffmpeg-0.6.0-py3-none-macosx_10_9_intel.macosx_10_9_x86_64.whl"]
+platforms = ["windows-x64"]
+wheels = ["./wheels/imageio_ffmpeg-0.6.0-py3-none-win_amd64.whl"]
 # END GENERATED CONTENT.

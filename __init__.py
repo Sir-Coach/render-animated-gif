@@ -1,54 +1,28 @@
 import bpy
 import os
 import subprocess
-import sys
 import tempfile
 import shutil
+
 from bpy.types import Operator
-from bpy.props import StringProperty, EnumProperty, IntProperty
+from bpy.props import StringProperty, EnumProperty, IntProperty, BoolProperty
+
 import imageio_ffmpeg
 
 
-def _ffmpeg_executable():
-    """Return ffmpeg, including binaries outside a macOS GUI app's PATH."""
-    try:
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except RuntimeError:
-        # Blender started from Finder or the Dock does not inherit the shell
-        # PATH, so imageio-ffmpeg cannot see Homebrew or MacPorts binaries.
-        if sys.platform == "darwin":
-            found = shutil.which(
-                "ffmpeg",
-                path=os.pathsep.join((
-                    "/opt/homebrew/bin",
-                    "/usr/local/bin",
-                    "/opt/local/bin",
-                )),
-            )
-            if found:
-                return found
-        raise
-
-
-class RENDER_OT_animation_gif(Operator):
-    """Render animation and export as GIF"""
-    bl_idname = "render.animation_gif"
-    bl_label = "Render Animation as GIF"
-    bl_description = "Renders Animation into a .GIF image file."
+class RENDER_OT_animated_gif(Operator):
+    bl_idname = "render.animated_gif"
+    bl_label = "Render Animated .GIF"
+    bl_description = "Renders an animated .GIF image."
     bl_options = {'PRESET', 'REGISTER'}
     filename_ext = ".gif"
 
-    filter_glob: StringProperty(default="*.gif", options={'HIDDEN'})
+    check_existing: BoolProperty(default=True, options={'HIDDEN'},)
+    filter_glob: StringProperty(default="*.gif", options={'HIDDEN'},)
+    filepath: StringProperty(name="File Path", description="Path to save the GIF file", subtype='FILE_PATH', default="//render.gif",)
 
-    filepath: StringProperty(
-        name="File Path",
-        description="Path to save the GIF file",
-        subtype='FILE_PATH',
-        default="//render.gif",
-    )
     quality: EnumProperty(
-        name="Quality",
-        description="GIF quality",
+        name="Quality", description="GIF quality preset",
         items=[
             ('LOW', "Low", "Smaller file, faster conversion"),
             ('MEDIUM', "Medium", "Balanced quality and file size"),
@@ -56,14 +30,36 @@ class RENDER_OT_animation_gif(Operator):
         ],
         default='MEDIUM',
     )
+
     scale: IntProperty(
-        name="Resolution %",
-        description="Renders the .GIF by a percentage of the current scene's resolution.",
-        default=100,
-        min=1,
-        max=100,
-        subtype='PERCENTAGE',
+        name="Resolution %", description="Renders the .GIF by a percentage of the current scene's resolution.\n(You can manually type a value bigger than 100%)",
+        default=100, min=1, soft_max=100, subtype='PERCENTAGE',
     )
+
+    fps_mode: EnumProperty(
+        name="Mode",
+        description="Choose which mode to set the GIF's frame rate or speed",
+        items=[
+            ('FPS', "GIF FPS", "Sets the GIF's frame rate independently of the scene's frame rate\n(lower values = slower, higher values = faster)"),
+            ('SPEED', "Speed %", "Sets the GIF's playback speed as a percentage of the scene's frame rate"),
+        ],
+        default='SPEED',
+    )
+
+    fps: IntProperty(
+        name="GIF FPS",
+        description=("Sets the GIF's playback frame rate independently of the scene's frame rate\n(lower values = slower, higher values = faster)"),
+        default=24, min=1, max=1000,
+    )
+
+    speed: IntProperty(
+        name="Speed %",
+        description="Sets the GIF's playback speed as a percentage of the scene's frame rate",
+        default=100, min=1, max=2000,
+    )
+
+    loop: BoolProperty(name="Loop", description="When enabled, the GIF will loop", default=True,)
+    loop_count: IntProperty(name="Loop Count", description="Number of times the GIF plays back (0 = infinite)", default=0, min=0,)
 
     def invoke(self, context, event):
         context.window_manager.fileselect_add(self)
@@ -74,107 +70,236 @@ class RENDER_OT_animation_gif(Operator):
         layout.use_property_split = True
         layout.use_property_decorate = False
 
-        # --- Export Options ---
+        # GIF Options (main)
         box = layout.box()
-        box.label(text="Export Options:", icon='RENDER_ANIMATION')
+        box.label(text="GIF Options:", icon='RENDER_ANIMATION')
         col = box.column()
         col.prop(self, "quality")
         col.prop(self, "scale")
 
+        # Playback Options
+        playback_box = layout.box()
+        playback_box.label(text="Playback Options:", icon='PLAY')
+        pcol = playback_box.column()
+
+        # Radio buttons for mode, side by side
+        row = pcol.row(align=True)
+        row.prop(self, "fps_mode", expand=True)
+
+        if self.fps_mode == 'FPS':
+            pcol.prop(self, "fps")
+        else:
+            pcol.prop(self, "speed")
+
+        # Loop and count
+        row = pcol.row(align=True)
+        row.prop(self, "loop")
+        if self.loop:
+            row.prop(self, "loop_count", text="Count")
+
     def execute(self, context):
         scene = context.scene
 
-        # Save original render settings
+        # Save original settings first
         original_filepath = scene.render.filepath
         original_format = scene.render.image_settings.file_format
         original_use_overwrite = scene.render.use_overwrite
         original_use_file_extension = scene.render.use_file_extension
         original_res_percentage = scene.render.resolution_percentage
-        original_ffmpeg_codec = scene.render.ffmpeg.codec
-        original_ffmpeg_format = scene.render.ffmpeg.format
+        original_color_mode = scene.render.image_settings.color_mode
+        original_frame = scene.frame_current
+
+        original_media_type = None
+        if hasattr(scene.render.image_settings, "media_type"):
+            original_media_type = scene.render.image_settings.media_type
+
+        # Save film transparency if available.
+        original_film_transparent = getattr(scene.render, "film_transparent", None)
+
+        # Determine transparency flag
+        use_transparency = bool(original_film_transparent) if original_film_transparent is not None else False
 
         temp_dir = tempfile.mkdtemp(prefix="temp_gif_render_")
-        temp_video_path = os.path.join(temp_dir, "render.mp4")
 
         try:
-            # Apply resolution scale using resolution_percentage
+            # Prepare PNG rendering
             scene.render.resolution_percentage = self.scale
 
-            # Set render settings for temporary video
-            scene.render.image_settings.file_format = 'FFMPEG'
-            scene.render.ffmpeg.codec = 'H264'
-            scene.render.ffmpeg.format = 'MPEG4'
-            scene.render.filepath = temp_video_path
+            if hasattr(scene.render.image_settings, "media_type"):
+                scene.render.image_settings.media_type = 'IMAGE'
+
+            scene.render.image_settings.file_format = 'PNG'
+            scene.render.image_settings.color_mode = 'RGBA' if use_transparency else 'RGB'
+
             scene.render.use_overwrite = True
             scene.render.use_file_extension = True
 
-            # Render animation
-            print("Rendering animation to temporary video...")
-            bpy.ops.render.render(animation=True)
+            # Render every frame
+            frame_start = scene.frame_start
+            frame_end = scene.frame_end
 
-            # Output path for final GIF
+            for frame_index, frame in enumerate(range(frame_start, frame_end + 1), start=1):
+                scene.frame_set(frame)
+
+                frame_path = os.path.join(temp_dir, f"frame_{frame:04d}.png")
+                scene.render.filepath = frame_path
+
+                result = bpy.ops.render.render(write_still=True)
+
+                if 'FINISHED' not in result:
+                    self.report({'ERROR'}, f"Failed to render frame {frame}")
+                    return {'CANCELLED'}
+
+                if not os.path.isfile(frame_path):
+                    self.report({'ERROR'}, f"Frame {frame} was not written: {frame_path}")
+                    return {'CANCELLED'}
+
+            # Output GIF path
             output_path = bpy.path.abspath(self.filepath)
             if not output_path.lower().endswith(".gif"):
                 output_path += ".gif"
-            os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-            # Build FFmpeg command
-            ffmpeg_exe = _ffmpeg_executable()
-            cmd = [ffmpeg_exe, "-y", "-i", temp_video_path]
+            output_dir = os.path.dirname(output_path)
+            if output_dir:
+                os.makedirs(output_dir, exist_ok=True)
 
+            # FFmpeg
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+
+            # Determine GIF playback timing
+            scene_fps = scene.render.fps / scene.render.fps_base
+
+            if self.fps_mode == 'FPS':
+                fps = self.fps
+                speed_filter = None
+            else:
+                fps = scene_fps
+                speed_factor = self.speed / 100
+                speed_filter = f"setpts=PTS/{speed_factor}"
+
+            # Loop arguments
+            if self.loop:
+                loop_args = ["-loop", str(self.loop_count)]
+            else:
+                loop_args = ["-loop", "-1"]
+
+            pattern = os.path.join(temp_dir, "frame_%04d.png")
+
+            # Build palettegen options depending on transparency
+            if use_transparency:
+                reserve = ":reserve_transparent=1"
+            else:
+                reserve = ""
+
+            # Quality presets
             if self.quality == 'HIGH':
                 # Two-pass palette generation
                 palette_file = os.path.join(temp_dir, "palette.png")
-                cmd_palette = [ffmpeg_exe, "-y", "-i", temp_video_path,
-                               "-vf", "palettegen=stats_mode=diff", palette_file]
+                cmd_palette = [
+                    ffmpeg_exe, "-y",
+                    "-framerate", str(fps),
+                    "-start_number", str(frame_start),
+                    "-i", pattern,
+                    "-vf", f"palettegen=stats_mode=diff{reserve}",
+                    palette_file,
+                ]
                 subprocess.run(cmd_palette, capture_output=True, text=True)
 
-                cmd += ["-i", palette_file,
-                        "-lavfi", "paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle",
-                        "-loop", "0", output_path]
-            elif self.quality == 'MEDIUM':
-                # Single pass with palettegen/use
-                cmd += ["-vf", "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
-                        "-loop", "0", output_path]
-            else:  # LOW
-                cmd += ["-loop", "0", output_path]
+                # Build final command with optional speed filter
+                if speed_filter:
+                    filter_complex = f"{speed_filter},paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"
+                else:
+                    filter_complex = "paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"
 
-            print("Converting video to GIF with FFmpeg...")
+                cmd = [
+                    ffmpeg_exe, "-y",
+                    "-framerate", str(fps),
+                    "-start_number", str(frame_start),
+                    "-i", pattern,
+                    "-i", palette_file,
+                    "-lavfi", filter_complex,
+                    *loop_args,
+                    output_path,
+                ]
+            elif self.quality == 'MEDIUM':
+                if speed_filter:
+                    filter_str = f"{speed_filter},split[s0][s1];[s0]palettegen{reserve}[p];[s1][p]paletteuse"
+                else:
+                    filter_str = f"split[s0][s1];[s0]palettegen{reserve}[p];[s1][p]paletteuse"
+                cmd = [
+                    ffmpeg_exe, "-y",
+                    "-framerate", str(fps),
+                    "-start_number", str(frame_start),
+                    "-i", pattern,
+                    "-vf", filter_str,
+                    *loop_args,
+                    output_path,
+                ]
+            else:  # LOW
+                if speed_filter:
+                    filter_str = f"{speed_filter},split[s0][s1];[s0]palettegen{reserve}[p];[s1][p]paletteuse=dither=none"
+                else:
+                    filter_str = f"split[s0][s1];[s0]palettegen{reserve}[p];[s1][p]paletteuse=dither=none"
+                cmd = [
+                    ffmpeg_exe, "-y",
+                    "-framerate", str(fps),
+                    "-start_number", str(frame_start),
+                    "-i", pattern,
+                    "-vf", filter_str,
+                    *loop_args,
+                    output_path,
+                ]
+
             result = subprocess.run(cmd, capture_output=True, text=True)
 
             if result.returncode != 0:
-                self.report({'ERROR'}, f"FFmpeg failed: {result.stderr}")
+                self.report({'ERROR'}, "FFmpeg failed:\n" + result.stderr)
+                return {'CANCELLED'}
+
+            if not os.path.isfile(output_path):
+                self.report({'ERROR'}, "FFmpeg reported success but GIF was not created.")
                 return {'CANCELLED'}
 
             self.report({'INFO'}, f"GIF saved to {output_path}")
             return {'FINISHED'}
 
+        except Exception as exc:
+            self.report({'ERROR'}, f"GIF export failed: {exc}")
+            return {'CANCELLED'}
+
         finally:
-            # Restore original render settings
+            # Restore original settings
+            scene.frame_set(original_frame)
+
             scene.render.filepath = original_filepath
-            scene.render.image_settings.file_format = original_format
             scene.render.use_overwrite = original_use_overwrite
             scene.render.use_file_extension = original_use_file_extension
             scene.render.resolution_percentage = original_res_percentage
-            scene.render.ffmpeg.codec = original_ffmpeg_codec
-            scene.render.ffmpeg.format = original_ffmpeg_format
 
-            # Clean up temporary files
+            if original_media_type is not None:
+                scene.render.image_settings.media_type = original_media_type
+
+            scene.render.image_settings.file_format = original_format
+            scene.render.image_settings.color_mode = original_color_mode
+
+            if original_film_transparent is not None:
+                scene.render.film_transparent = original_film_transparent
+
             shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def menu_func(self, context):
-    self.layout.operator(RENDER_OT_animation_gif.bl_idname)
+    self.layout.operator(RENDER_OT_animated_gif.bl_idname, icon='PLAY',)
 
 
 def register():
-    bpy.utils.register_class(RENDER_OT_animation_gif)
+    bpy.utils.register_class(RENDER_OT_animated_gif)
     bpy.types.TOPBAR_MT_render.append(menu_func)
 
 
 def unregister():
     bpy.types.TOPBAR_MT_render.remove(menu_func)
-    bpy.utils.unregister_class(RENDER_OT_animation_gif)
+    bpy.utils.unregister_class(RENDER_OT_animated_gif)
 
 
 if __name__ == "__main__":
