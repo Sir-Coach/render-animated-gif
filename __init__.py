@@ -3,6 +3,7 @@ import os
 import subprocess
 import tempfile
 import shutil
+import random
 
 from bpy.types import Operator
 from bpy.props import StringProperty, EnumProperty, IntProperty, BoolProperty
@@ -24,9 +25,11 @@ class RENDER_OT_animated_gif(Operator):
     quality: EnumProperty(
         name="Quality", description="GIF quality preset",
         items=[
-            ('LOW', "Low", "Smaller file, faster conversion"),
+            ('VERY_LOW', "Very Low", "Smallest file size, greatly reduced quality"),
+            ('LOW', "Low", "Small file size, reduced quality"),
             ('MEDIUM', "Medium", "Balanced quality and file size"),
-            ('HIGH', "High", "Best quality, larger file"),
+            ('HIGH', "High", "High quality, larger file size"),
+            ('VERY_HIGH', "Very High", "Best quality, largest file size"),
         ],
         default='MEDIUM',
     )
@@ -49,19 +52,28 @@ class RENDER_OT_animated_gif(Operator):
     fps: IntProperty(
         name="GIF FPS",
         description=("Sets the GIF's playback frame rate independently of the scene's frame rate\n(lower values = slower, higher values = faster)"),
-        default=24, min=1, max=1000,
+        default=24, min=1, soft_max=960,
     )
 
     speed: IntProperty(
         name="Speed %",
         description="Sets the GIF's playback speed as a percentage of the scene's frame rate",
-        default=100, min=1, max=2000,
+        default=100, min=1, soft_max=1600,
     )
 
     loop: BoolProperty(name="Loop", description="When enabled, the GIF will loop", default=True,)
-    loop_count: IntProperty(name="Loop Count", description="Number of times the GIF plays back (0 = infinite)", default=0, min=0,)
+    loop_count: IntProperty(name="Loop Count", description="Number of times the GIF plays back (0 = infinite)", default=0, min=0, soft_max=999)
 
     def invoke(self, context, event):
+        if bpy.data.filepath:
+            base = os.path.splitext(bpy.path.basename(bpy.data.filepath))[0]
+            directory = os.path.dirname(bpy.data.filepath)
+        else:
+            base = "untitled"
+            directory = ""
+
+        self.filepath = os.path.join(directory, base + ".gif")
+
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
@@ -82,7 +94,6 @@ class RENDER_OT_animated_gif(Operator):
         playback_box.label(text="Playback Options:", icon='PLAY')
         pcol = playback_box.column()
 
-        # Radio buttons for mode, side by side
         row = pcol.row(align=True)
         row.prop(self, "fps_mode", expand=True)
 
@@ -99,8 +110,9 @@ class RENDER_OT_animated_gif(Operator):
 
     def execute(self, context):
         scene = context.scene
+        wm = context.window_manager
 
-        # Save original settings first
+        # Save original settings
         original_filepath = scene.render.filepath
         original_format = scene.render.image_settings.file_format
         original_use_overwrite = scene.render.use_overwrite
@@ -113,7 +125,6 @@ class RENDER_OT_animated_gif(Operator):
         if hasattr(scene.render.image_settings, "media_type"):
             original_media_type = scene.render.image_settings.media_type
 
-        # Save film transparency if available.
         original_film_transparent = getattr(scene.render, "film_transparent", None)
 
         # Determine transparency flag
@@ -122,7 +133,6 @@ class RENDER_OT_animated_gif(Operator):
         temp_dir = tempfile.mkdtemp(prefix="temp_gif_render_")
 
         try:
-            # Prepare PNG rendering
             scene.render.resolution_percentage = self.scale
 
             if hasattr(scene.render.image_settings, "media_type"):
@@ -137,6 +147,15 @@ class RENDER_OT_animated_gif(Operator):
             # Render every frame
             frame_start = scene.frame_start
             frame_end = scene.frame_end
+            total_frames = frame_end - frame_start + 1
+
+            # Start progress bar
+            wm.progress_begin(0, 100)
+
+            # Arbitrarily caps the progress percentage, this is
+            # because there's no way for me to easily dynamically
+            # know how long imageio-ffmpeg library takes to make a .GIF
+            progress_cap = random.uniform(80,90)
 
             for frame_index, frame in enumerate(range(frame_start, frame_end + 1), start=1):
                 scene.frame_set(frame)
@@ -154,6 +173,12 @@ class RENDER_OT_animated_gif(Operator):
                     self.report({'ERROR'}, f"Frame {frame} was not written: {frame_path}")
                     return {'CANCELLED'}
 
+                # Arbitrarily caps the progress percentage, this is
+                # because there's no way for me to easily dynamically
+                # know how long imageio-ffmpeg library takes to make a .GIF
+                progress = (frame_index / total_frames) * progress_cap
+                wm.progress_update(progress)
+
             # Output GIF path
             output_path = bpy.path.abspath(self.filepath)
             if not output_path.lower().endswith(".gif"):
@@ -163,10 +188,8 @@ class RENDER_OT_animated_gif(Operator):
             if output_dir:
                 os.makedirs(output_dir, exist_ok=True)
 
-            # FFmpeg
             ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
 
-            # Determine GIF playback timing
             scene_fps = scene.render.fps / scene.render.fps_base
 
             if self.fps_mode == 'FPS':
@@ -177,7 +200,6 @@ class RENDER_OT_animated_gif(Operator):
                 speed_factor = self.speed / 100
                 speed_filter = f"setpts=PTS/{speed_factor}"
 
-            # Loop arguments
             if self.loop:
                 loop_args = ["-loop", str(self.loop_count)]
             else:
@@ -185,70 +207,75 @@ class RENDER_OT_animated_gif(Operator):
 
             pattern = os.path.join(temp_dir, "frame_%04d.png")
 
-            # Build palettegen options depending on transparency
             if use_transparency:
                 reserve = ":reserve_transparent=1"
             else:
                 reserve = ""
 
-            # Quality presets
-            if self.quality == 'HIGH':
-                # Two-pass palette generation
-                palette_file = os.path.join(temp_dir, "palette.png")
-                cmd_palette = [
-                    ffmpeg_exe, "-y",
-                    "-framerate", str(fps),
-                    "-start_number", str(frame_start),
-                    "-i", pattern,
-                    "-vf", f"palettegen=stats_mode=diff{reserve}",
-                    palette_file,
-                ]
-                subprocess.run(cmd_palette, capture_output=True, text=True)
-
-                # Build final command with optional speed filter
-                if speed_filter:
-                    filter_complex = f"{speed_filter},paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"
-                else:
-                    filter_complex = "paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"
-
-                cmd = [
-                    ffmpeg_exe, "-y",
-                    "-framerate", str(fps),
-                    "-start_number", str(frame_start),
-                    "-i", pattern,
-                    "-i", palette_file,
-                    "-lavfi", filter_complex,
-                    *loop_args,
-                    output_path,
-                ]
+            # Quality color and dither presets
+            if self.quality == 'VERY_LOW':
+                max_colors = 64
+                dither = "none"
+            elif self.quality == 'LOW':
+                max_colors = 128
+                dither = "none"
             elif self.quality == 'MEDIUM':
-                if speed_filter:
-                    filter_str = f"{speed_filter},split[s0][s1];[s0]palettegen{reserve}[p];[s1][p]paletteuse"
-                else:
-                    filter_str = f"split[s0][s1];[s0]palettegen{reserve}[p];[s1][p]paletteuse"
-                cmd = [
-                    ffmpeg_exe, "-y",
-                    "-framerate", str(fps),
-                    "-start_number", str(frame_start),
-                    "-i", pattern,
-                    "-vf", filter_str,
-                    *loop_args,
-                    output_path,
-                ]
-            else:  # LOW
-                if speed_filter:
-                    filter_str = f"{speed_filter},split[s0][s1];[s0]palettegen{reserve}[p];[s1][p]paletteuse=dither=none"
-                else:
-                    filter_str = f"split[s0][s1];[s0]palettegen{reserve}[p];[s1][p]paletteuse=dither=none"
-                cmd = [
-                    ffmpeg_exe, "-y",
-                    "-framerate", str(fps),
-                    "-start_number", str(frame_start),
-                    "-i", pattern,
-                    "-vf", filter_str,
-                    *loop_args,
-                    output_path,
-                ]
+                max_colors = 192
+                dither = "bayer:bayer_scale=5"
+            elif self.quality == 'HIGH':
+                max_colors = 224
+                dither = "sierra2"
+            else:  # VERY_HIGH
+                max_colors = 256
+                dither = "sierra3"
+
+            # Construct palettegen filter string
+            palette_filter = (
+                f"palettegen="
+                f"stats_mode=diff:"
+                f"max_colors={max_colors}"
+                f"{reserve}"
+            )
+
+            # Arbitrarily caps the progress percentage, this is
+            # because there's no way for me to easily dynamically
+            # know how long imageio-ffmpeg library takes to make a .GIF
+            wm.progress_update(progress)
+
+            palette_file = os.path.join(temp_dir, "palette.png")
+            cmd_palette = [
+                ffmpeg_exe, "-y",
+                "-framerate", str(fps),
+                "-start_number", str(frame_start),
+                "-i", pattern,
+                "-vf", palette_filter,
+                palette_file,
+            ]
+            palette_result = subprocess.run(cmd_palette, capture_output=True, text=True)
+            if palette_result.returncode != 0:
+                self.report({'ERROR'}, f"FFmpeg palette generation failed:\n{palette_result.stderr}")
+                return {'CANCELLED'}
+
+            if dither == "none":
+                dither_opt = "dither=none"
+            else:
+                dither_opt = f"dither={dither}:diff_mode=rectangle"
+
+            if speed_filter:
+                filter_complex = f"{speed_filter},paletteuse={dither_opt}"
+            else:
+                filter_complex = f"paletteuse={dither_opt}"
+
+            cmd = [
+                ffmpeg_exe, "-y",
+                "-framerate", str(fps),
+                "-start_number", str(frame_start),
+                "-i", pattern,
+                "-i", palette_file,
+                "-lavfi", filter_complex,
+                *loop_args,
+                output_path,
+            ]
 
             result = subprocess.run(cmd, capture_output=True, text=True)
 
@@ -260,6 +287,9 @@ class RENDER_OT_animated_gif(Operator):
                 self.report({'ERROR'}, "FFmpeg reported success but GIF was not created.")
                 return {'CANCELLED'}
 
+            # GIF finished
+            wm.progress_update(100)
+
             self.report({'INFO'}, f"GIF saved to {output_path}")
             return {'FINISHED'}
 
@@ -268,6 +298,9 @@ class RENDER_OT_animated_gif(Operator):
             return {'CANCELLED'}
 
         finally:
+            # Always end progress bar
+            wm.progress_end()
+
             # Restore original settings
             scene.frame_set(original_frame)
 
