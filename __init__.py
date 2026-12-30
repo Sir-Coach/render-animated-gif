@@ -22,8 +22,20 @@ class RENDER_OT_animated_gif(Operator):
     filter_glob: StringProperty(default="*.gif", options={'HIDDEN'},)
     filepath: StringProperty(name="File Path", description="Path to save the GIF file", subtype='FILE_PATH', default="//render.gif",)
 
+    # Quality mode selector
+    quality_mode: EnumProperty(
+        name="Mode",
+        description="Choose between Basic quality presets or Advanced manual control",
+        items=[
+            ('BASIC', "Basic", "Use quality presets"),
+            ('ADVANCED', "Advanced", "Manually set colors and dithering"),
+        ],
+        default='BASIC',
+    )
+
+    # Basic mode: quality presets
     quality: EnumProperty(
-        name="Quality", description="GIF quality preset",
+        name="Quality Preset", description="GIF quality preset",
         items=[
             ('VERY_LOW', "Very Low", "Smallest file size, greatly reduced quality"),
             ('LOW', "Low", "Small file size, reduced quality"),
@@ -32,6 +44,38 @@ class RENDER_OT_animated_gif(Operator):
             ('VERY_HIGH', "Very High", "Best quality, largest file size"),
         ],
         default='MEDIUM',
+    )
+
+    # Advanced mode: colors
+    advanced_colors: IntProperty(
+        name="Palette Size",
+        description="Maximum number of colors in the GIF palette.\n1 is reserved for transparency",
+        default=256, min=3, max=256,
+    )
+
+    # Advanced mode: dithering
+    advanced_dither: EnumProperty(
+        name="Dithering",
+        description="Dithering algorithm used when mapping colors to the palette",
+        items=[
+            ('none', "None", "No dithering. Best for pixel art, flat colors.\nCan produce visible banding on gradients."),
+            ('bayer', "Bayer", "Ordered dithering."),
+            ('heckbert', "Heckbert", "Simple error diffusion (legacy)."),
+            ('floyd_steinberg', "Floyd-Steinberg", "Classic error diffusion.\nGood general-purpose quality."),
+            ('sierra2', "Sierra2", "Two-row error diffusion.\nGood quality for most content."),
+            ('sierra2_4a', "Sierra2-4A", "Sierra2 'Lite' variant.\nExcellent balance of speed and quality for general use."),
+            ('sierra3', "Sierra3", "Three-row error diffusion.\nSlowest to encode, but highest quality."),
+            ('burkes', "Burkes", "Simplified error diffusion, faster than Sierra.\nDecent quality but faster speed."),
+            ('atkinson', "Atkinson", "High-contrast error diffusion.\nCan create a stylized retro look."),
+        ],
+        default='sierra2_4a',
+    )
+
+    # Advanced mode: Bayer scale (only used when dither == 'bayer')
+    advanced_bayer_scale: IntProperty(
+        name="Bayer Scale",
+        description="Scale of Bayer dithering pattern.\nLower = more visible pattern, higher = less visible pattern",
+        default=2, min=0, max=5,
     )
 
     scale: IntProperty(
@@ -52,13 +96,13 @@ class RENDER_OT_animated_gif(Operator):
     fps: IntProperty(
         name="GIF FPS",
         description=("Sets the GIF's playback frame rate independently of the scene's frame rate\n(lower values = slower, higher values = faster)"),
-        default=24, min=1, soft_max=960,
+        default=24, min=1, max=1000,
     )
 
     speed: IntProperty(
         name="Speed %",
         description="Sets the GIF's playback speed as a percentage of the scene's frame rate",
-        default=100, min=1, soft_max=1600,
+        default=100, min=1, max=2000,
     )
 
     loop: BoolProperty(name="Loop", description="When enabled, the GIF will loop", default=True,)
@@ -86,8 +130,22 @@ class RENDER_OT_animated_gif(Operator):
         box = layout.box()
         box.label(text="GIF Options:", icon='RENDER_ANIMATION')
         col = box.column()
-        col.prop(self, "quality")
+
+        # Resolution %
         col.prop(self, "scale")
+
+        # Quality Mode radio buttons (Basic / Advanced)
+        row = col.row(align=True)
+        row.prop(self, "quality_mode", expand=True)
+
+        if self.quality_mode == 'BASIC':
+            col.prop(self, "quality")
+        else:
+            # Advanced mode: Dither → Bayer Scale (if Bayer) → Palette Size
+            col.prop(self, "advanced_dither")
+            if self.advanced_dither == 'bayer':
+                col.prop(self, "advanced_bayer_scale")
+            col.prop(self, "advanced_colors")
 
         # Playback Options
         playback_box = layout.box()
@@ -149,13 +207,9 @@ class RENDER_OT_animated_gif(Operator):
             frame_end = scene.frame_end
             total_frames = frame_end - frame_start + 1
 
-            # Start progress bar
             wm.progress_begin(0, 100)
 
-            # Arbitrarily caps the progress percentage, this is
-            # because there's no way for me to easily dynamically
-            # know how long imageio-ffmpeg library takes to make a .GIF
-            progress_cap = random.uniform(80,90)
+            progress_cap = random.uniform(84, 90)
 
             for frame_index, frame in enumerate(range(frame_start, frame_end + 1), start=1):
                 scene.frame_set(frame)
@@ -173,9 +227,6 @@ class RENDER_OT_animated_gif(Operator):
                     self.report({'ERROR'}, f"Frame {frame} was not written: {frame_path}")
                     return {'CANCELLED'}
 
-                # Arbitrarily caps the progress percentage, this is
-                # because there's no way for me to easily dynamically
-                # know how long imageio-ffmpeg library takes to make a .GIF
                 progress = (frame_index / total_frames) * progress_cap
                 wm.progress_update(progress)
 
@@ -212,22 +263,31 @@ class RENDER_OT_animated_gif(Operator):
             else:
                 reserve = ""
 
-            # Quality color and dither presets
-            if self.quality == 'VERY_LOW':
-                max_colors = 64
-                dither = "none"
-            elif self.quality == 'LOW':
-                max_colors = 128
-                dither = "none"
-            elif self.quality == 'MEDIUM':
-                max_colors = 192
-                dither = "bayer:bayer_scale=5"
-            elif self.quality == 'HIGH':
-                max_colors = 224
-                dither = "sierra2"
-            else:  # VERY_HIGH
-                max_colors = 256
-                dither = "sierra3"
+            # Determine quality parameters based on mode
+            if self.quality_mode == 'BASIC':
+                # Basic mode: use presets
+                if self.quality == 'VERY_LOW':
+                    max_colors = 64
+                    dither = "none"
+                elif self.quality == 'LOW':
+                    max_colors = 128
+                    dither = "none"
+                elif self.quality == 'MEDIUM':
+                    max_colors = 192
+                    dither = "bayer:bayer_scale=5"
+                elif self.quality == 'HIGH':
+                    max_colors = 224
+                    dither = "sierra2"
+                else:  # 'VERY_HIGH'
+                    max_colors = 256
+                    dither = "sierra3"
+            else:
+                # Advanced mode: use manual settings
+                max_colors = self.advanced_colors
+                if self.advanced_dither == 'bayer':
+                    dither = f"bayer:bayer_scale={self.advanced_bayer_scale}"
+                else:
+                    dither = self.advanced_dither
 
             # Construct palettegen filter string
             palette_filter = (
@@ -237,10 +297,7 @@ class RENDER_OT_animated_gif(Operator):
                 f"{reserve}"
             )
 
-            # Arbitrarily caps the progress percentage, this is
-            # because there's no way for me to easily dynamically
-            # know how long imageio-ffmpeg library takes to make a .GIF
-            wm.progress_update(progress)
+            wm.progress_update(progress_cap)
 
             palette_file = os.path.join(temp_dir, "palette.png")
             cmd_palette = [
@@ -256,6 +313,7 @@ class RENDER_OT_animated_gif(Operator):
                 self.report({'ERROR'}, f"FFmpeg palette generation failed:\n{palette_result.stderr}")
                 return {'CANCELLED'}
 
+            # Build dither option string for paletteuse
             if dither == "none":
                 dither_opt = "dither=none"
             else:
@@ -287,7 +345,6 @@ class RENDER_OT_animated_gif(Operator):
                 self.report({'ERROR'}, "FFmpeg reported success but GIF was not created.")
                 return {'CANCELLED'}
 
-            # GIF finished
             wm.progress_update(100)
 
             self.report({'INFO'}, f"GIF saved to {output_path}")
@@ -298,10 +355,8 @@ class RENDER_OT_animated_gif(Operator):
             return {'CANCELLED'}
 
         finally:
-            # Always end progress bar
             wm.progress_end()
 
-            # Restore original settings
             scene.frame_set(original_frame)
 
             scene.render.filepath = original_filepath
