@@ -1,6 +1,7 @@
 import bpy
 import os
 import subprocess
+import sys
 import tempfile
 import shutil
 import random
@@ -10,6 +11,26 @@ from bpy.props import StringProperty, EnumProperty, IntProperty, BoolProperty
 
 import imageio_ffmpeg
 
+def _ffmpeg_executable():
+    """Return ffmpeg, including binaries outside a macOS GUI app's PATH."""
+    # Fixes Issue #1
+    try:
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except RuntimeError:
+        # Blender started from Finder or the Dock does not inherit the shell
+        # PATH, so imageio-ffmpeg cannot see Homebrew or MacPorts binaries.
+        if sys.platform == "darwin":
+            found = shutil.which(
+                "ffmpeg",
+                path=os.pathsep.join((
+                    "/opt/homebrew/bin",
+                    "/usr/local/bin",
+                    "/opt/local/bin",
+                )),
+            )
+            if found:
+                return found
+        raise
 
 class RENDER_OT_animated_gif(Operator):
     bl_idname = "render.animated_gif"
@@ -203,9 +224,10 @@ class RENDER_OT_animated_gif(Operator):
             col.prop(self, "quality")
         else:
             # Advanced mode: Dither → Bayer Scale (if Bayer) → Palette Size
-            col.prop(self, "advanced_dither")
+            row = col.row(align=True)
+            row.prop(self, "advanced_dither")
             if self.advanced_dither == 'bayer':
-                col.prop(self, "advanced_bayer_scale")
+                row.prop(self, "advanced_bayer_scale", text="Scale")
             col.prop(self, "advanced_colors")
 
         # Playback Options
@@ -349,7 +371,7 @@ class RENDER_OT_animated_gif(Operator):
             if output_dir:
                 os.makedirs(output_dir, exist_ok=True)
 
-            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+            ffmpeg_exe = _ffmpeg_executable()
 
             scene_fps = scene.render.fps / scene.render.fps_base
 
