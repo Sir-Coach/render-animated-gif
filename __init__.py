@@ -22,6 +22,42 @@ class RENDER_OT_animated_gif(Operator):
     filter_glob: StringProperty(default="*.gif", options={'HIDDEN'},)
     filepath: StringProperty(name="File Path", description="Path to save the GIF file", subtype='FILE_PATH', default="//render.gif",)
 
+    # Frame Range
+    range_mode: EnumProperty(
+        name="Range",
+        description="Choose which frame range to render",
+        items=[
+            ('TIMELINE', "Entire Timeline", "Use the scene timeline"),
+            ('SCENE_MARKERS', "Markers", "Use timeline markers to define the range"),
+            ('CUSTOM', "Custom", "Manually specify start/end frames"),
+        ],
+        default='TIMELINE',
+    )
+
+    start_marker: StringProperty(
+        name="Start Marker",
+        description="Timeline marker that defines the first frame",
+        default="",
+    )
+
+    end_marker: StringProperty(
+        name="End Marker",
+        description="Timeline marker that defines the last frame",
+        default="",
+    )
+
+    custom_start: IntProperty(
+        name="Start",
+        description="First frame of the rendering range",
+        default=1,
+    )
+
+    custom_end: IntProperty(
+        name="End",
+        description="Final frame of the rendering range",
+        default=250,
+    )
+
     # Quality mode selector
     quality_mode: EnumProperty(
         name="Mode",
@@ -74,7 +110,7 @@ class RENDER_OT_animated_gif(Operator):
     # Advanced mode: Bayer scale (only used when dither == 'bayer')
     advanced_bayer_scale: IntProperty(
         name="Bayer Scale",
-        description="Scale of Bayer dithering pattern.\nLower = more visible pattern, higher = less visible pattern",
+        description="Scale of Bayer dithering pattern.\n0 = more visible pattern, 5 = less visible pattern",
         default=2, min=0, max=5,
     )
 
@@ -109,6 +145,11 @@ class RENDER_OT_animated_gif(Operator):
     loop_count: IntProperty(name="Loop Count", description="Number of times the GIF plays back (0 = infinite)", default=0, min=0, soft_max=999)
 
     def invoke(self, context, event):
+        # Sync custom range with scene if still at factory defaults
+        if self.custom_start == 1 and self.custom_end == 250:
+            self.custom_start = context.scene.frame_start
+            self.custom_end = context.scene.frame_end
+
         if bpy.data.filepath:
             base = os.path.splitext(bpy.path.basename(bpy.data.filepath))[0]
             directory = os.path.dirname(bpy.data.filepath)
@@ -125,6 +166,26 @@ class RENDER_OT_animated_gif(Operator):
         layout = self.layout
         layout.use_property_split = True
         layout.use_property_decorate = False
+
+        # Frame Range box
+        range_box = layout.box()
+        range_box.label(text="Frame Options:", icon='TIME')
+        rcol = range_box.column()
+
+        rcol.prop(self, "range_mode")
+
+        if self.range_mode == 'CUSTOM':
+            rcol.prop(self, "custom_start")
+            rcol.prop(self, "custom_end")
+        elif self.range_mode == 'SCENE_MARKERS':
+            rcol.prop_search(
+                self, "start_marker", context.scene, "timeline_markers",
+                text="Start",
+            )
+            rcol.prop_search(
+                self, "end_marker", context.scene, "timeline_markers",
+                text="End",
+            )
 
         # GIF Options (main)
         box = layout.box()
@@ -170,6 +231,57 @@ class RENDER_OT_animated_gif(Operator):
         scene = context.scene
         wm = context.window_manager
 
+        # Determine the frame range before changing render settings.
+        # This operator never modifies scene.frame_start/end.
+        if self.range_mode == 'TIMELINE':
+            frame_start = scene.frame_start
+            frame_end = scene.frame_end
+
+        elif self.range_mode == 'CUSTOM':
+            if self.custom_end < self.custom_start:
+                self.report(
+                    {'ERROR'},
+                    "End frame must be greater than or equal to Start frame.",
+                )
+                return {'CANCELLED'}
+
+            frame_start = self.custom_start
+            frame_end = self.custom_end
+
+        else:  # SCENE_MARKERS
+            if not self.start_marker.strip():
+                self.report({'ERROR'}, "Start marker is not specified.")
+                return {'CANCELLED'}
+
+            if not self.end_marker.strip():
+                self.report({'ERROR'}, "End marker is not specified.")
+                return {'CANCELLED'}
+
+            start_marker = scene.timeline_markers.get(self.start_marker)
+            if start_marker is None:
+                self.report(
+                    {'ERROR'},
+                    f"Invalid marker name: '{self.start_marker}'.",
+                )
+                return {'CANCELLED'}
+
+            end_marker = scene.timeline_markers.get(self.end_marker)
+            if end_marker is None:
+                self.report(
+                    {'ERROR'},
+                    f"Invalid marker name: '{self.end_marker}'.",
+                )
+                return {'CANCELLED'}
+
+            frame_start = start_marker.frame
+            frame_end = end_marker.frame
+            if frame_end < frame_start:
+                self.report(
+                    {'ERROR'},
+                    "End marker must be on the same frame as or after Start marker.",
+                )
+                return {'CANCELLED'}
+
         # Save original settings
         original_filepath = scene.render.filepath
         original_format = scene.render.image_settings.file_format
@@ -203,8 +315,6 @@ class RENDER_OT_animated_gif(Operator):
             scene.render.use_file_extension = True
 
             # Render every frame
-            frame_start = scene.frame_start
-            frame_end = scene.frame_end
             total_frames = frame_end - frame_start + 1
 
             wm.progress_begin(0, 100)
@@ -280,7 +390,7 @@ class RENDER_OT_animated_gif(Operator):
                     dither = "sierra2"
                 else:  # 'VERY_HIGH'
                     max_colors = 256
-                    dither = "sierra3"
+                    dither = "sierra2_4a"
             else:
                 # Advanced mode: use manual settings
                 max_colors = self.advanced_colors

@@ -9,5 +9,3 @@ For known issues and limitations, please check out the addon from the [Official 
 Uses the `imageio-ffmpeg` Python library.
 
 This add-on was formerly called "Render Animated .GIF"; the name changed with the release of v2.0.0.
-
-From December 29, 2026 onwards, I will remake the git repository so that its commit history now matches the version history on the Extensions Platform. (Version 2.0.0 would be released on the platform, while this repo was stuck with 1.2.2.)
